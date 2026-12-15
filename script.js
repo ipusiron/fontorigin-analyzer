@@ -487,10 +487,9 @@ function cropGlyphsFromText(cnv, glyphs, pageWPt) {
 
   document.getElementById('btnSaveCorpus').addEventListener('click', () => {
     if (!lastFeatures) { showToast(t('toastAnalyzeFirst'), 'warning'); return; }
-    const key = 'foa_corpus';
-    let list = []; try { list = JSON.parse(localStorage.getItem(key) || '[]'); if (!Array.isArray(list)) list = []; } catch (e) { list = []; }
-    list.push(lastFeatures);
-    try { localStorage.setItem(key, JSON.stringify(list)); } catch (e) {}
+    const stored = readCorpus();
+    if (stored.error) { showToast(t(stored.error), 'error'); return; }
+    if (!writeCorpus(stored.raw, [...stored.entries, lastFeatures])) return;
     showToast(t('toastSaved'), 'success');
     renderCorpus();
   });
@@ -1085,15 +1084,48 @@ function cropGlyphsFromText(cnv, glyphs, pageWPt) {
 })();
 
 /* ===== Corpus tab ===== */
+const CORPUS_KEY = 'foa_corpus';
+let importRevision = 0;
+
+function readCorpus() {
+  let raw;
+  try { raw = localStorage.getItem(CORPUS_KEY); }
+  catch (_) { return { error: 'corpusUnavailable' }; }
+  try {
+    const entries = raw === null ? [] : JSON.parse(raw);
+    const parsed = Core.parseCorpus(entries);
+    // Never use filtered row numbers to delete from a partially damaged list.
+    if (Array.isArray(entries) && parsed.ok && parsed.list.length === entries.length) return { raw, entries, list: parsed.list };
+  } catch (_) { /* Malformed data must not become an empty list on save. */ }
+  return { raw, error: 'corpusCorrupt' };
+}
+
+function writeCorpus(expectedRaw, entries) {
+  try {
+    if (localStorage.getItem(CORPUS_KEY) !== expectedRaw) {
+      renderCorpus();
+      showToast(t('toastCorpusChanged'), 'warning');
+      return false;
+    }
+    localStorage.setItem(CORPUS_KEY, JSON.stringify(entries));
+    return true;
+  } catch (_) {
+    showToast(t('toastCorpusWriteFailed'), 'error');
+    return false;
+  }
+}
+
 function renderCorpus() {
   const body = document.getElementById('corpusBody'); if (!body) return;
-  const key = 'foa_corpus';
-  // Sanitize on read too: a hand-edited localStorage value is untrusted.
-  const parsed = Core.parseCorpus(localStorage.getItem(key) || '[]');
-  const list = parsed.list;
+  const stored = readCorpus();
+  const list = stored.list || [];
   body.replaceChildren();
   const empty = document.getElementById('corpusEmpty');
-  if (empty) empty.hidden = list.length > 0;
+  if (empty) {
+    empty.dataset.i18n = stored.error || 'corpusEmpty';
+    empty.textContent = t(empty.dataset.i18n);
+    empty.hidden = list.length > 0;
+  }
 
   list.forEach((f, i) => {
     const tr = document.createElement('tr');
@@ -1104,10 +1136,8 @@ function renderCorpus() {
     const del = document.createElement('button');
     del.type = 'button'; del.className = 'btn btn-mini'; del.textContent = t('btnDelete'); del.dataset.i = String(i);
     del.addEventListener('click', () => {
-      const cur = Core.parseCorpus(localStorage.getItem(key) || '[]').list;
-      cur.splice(i, 1);
-      try { localStorage.setItem(key, JSON.stringify(cur)); } catch (e) {}
-      renderCorpus();
+      const remaining = stored.entries.filter((_, index) => index !== i);
+      if (writeCorpus(stored.raw, remaining)) renderCorpus();
     });
     tdAction.appendChild(del); tr.appendChild(tdAction);
     body.appendChild(tr);
@@ -1115,8 +1145,11 @@ function renderCorpus() {
 }
 function safeDate(iso) { const d = new Date(iso); return isNaN(d) ? '–' : d.toLocaleString(); }
 
+document.addEventListener('foa:lang', renderCorpus);
 document.getElementById('btnExportCorpus').addEventListener('click', () => {
-  const raw = localStorage.getItem('foa_corpus') || '[]';
+  const stored = readCorpus();
+  if (stored.raw === undefined) { showToast(t(stored.error), 'error'); return; }
+  const raw = stored.raw ?? '[]';
   const now = new Date();
   const pad = n => String(n).padStart(2, '0');
   const filename = `fontorigin_corpus_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.json`;
@@ -1128,23 +1161,38 @@ document.getElementById('btnExportCorpus').addEventListener('click', () => {
 document.getElementById('btnImportCorpus').addEventListener('click', () => document.getElementById('importCorpus').click());
 document.getElementById('importCorpus').addEventListener('change', async e => {
   const file = e.target.files?.[0]; if (!file) return;
-  const text = await readFileAsText(file);
-  const result = Core.parseCorpus(text);
-  if (!result.ok) { showToast(t('toastImportFailed'), 'error'); e.target.value = ''; return; }
-  // Store only the sanitized list so nothing malicious survives in localStorage.
-  const rawCount = (() => { try { const a = JSON.parse(text); return Array.isArray(a) ? a.length : 0; } catch (x) { return 0; } })();
-  const skipped = rawCount - result.list.length;
-  try { localStorage.setItem('foa_corpus', JSON.stringify(result.list)); } catch (x) {}
+  e.target.value = '';
+  const revision = ++importRevision;
+  const stored = readCorpus();
+  if (stored.raw === undefined) { showToast(t(stored.error), 'error'); return; }
+  let entries, result;
+  try {
+    const text = await readFileAsText(file);
+    if (revision !== importRevision) return;
+    entries = JSON.parse(text);
+    result = Core.parseCorpus(entries);
+  } catch (_) {
+    if (revision === importRevision) showToast(t('toastImportFailed'), 'error');
+    return;
+  }
+  if (!Array.isArray(entries) || !result.ok || (entries.length && !result.list.length)) {
+    showToast(t('toastImportFailed'), 'error');
+    return;
+  }
+  const skipped = entries.length - result.list.length;
+  if ((stored.error || stored.entries.length) && !confirm(t('confirmCorpusReplace', { count: result.list.length }))) return;
+  if (!writeCorpus(stored.raw, result.list)) return;
   renderCorpus();
   if (skipped > 0) showToast(t('toastImportSkipped', { count: result.list.length, skipped }), 'warning');
   else showToast(t('toastImportOk', { count: result.list.length }), 'success');
-  e.target.value = '';
 });
 
 /* ===== Toast ===== */
 function showToast(message, type = 'info') {
+  document.querySelector('.toast')?.remove();
   const toast = document.createElement('div');
   toast.className = `toast toast-${type}`;
+  toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
   toast.textContent = message;
   document.body.appendChild(toast);
   setTimeout(() => toast.classList.add('show'), 10);
